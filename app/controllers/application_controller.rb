@@ -1,19 +1,21 @@
 class ApplicationController < ActionController::Base
   FORM_METADATA_PARAM_KEYS = %w[authenticity_token commit].freeze
-  MINIMUM_BROWSER_VERSIONS = {
+  ADMIN_MINIMUM_BROWSER_VERSIONS = {
     safari: 16.4,
     chrome: 108,
     firefox: 121,
     opera: 94,
     ie: false
   }.freeze
+  # Employee corrections use CSS :has(), and Hotwire loads through native import maps.
+  EMPLOYEE_MINIMUM_BROWSER_VERSIONS = ADMIN_MINIMUM_BROWSER_VERSIONS.merge(chrome: 105, opera: 91).freeze
 
   include EmployeeAuthentication
   include ManagerAuthentication
   include AuditRecording
 
-  # Keep the floor close to the app's importmap, CSS :has, and viewport-unit requirements.
-  allow_browser versions: MINIMUM_BROWSER_VERSIONS, unless: :browser_check_skipped?
+  allow_browser versions: ADMIN_MINIMUM_BROWSER_VERSIONS, if: :admin_browser_check?
+  allow_browser versions: EMPLOYEE_MINIMUM_BROWSER_VERSIONS, unless: :employee_browser_check_skipped?
 
   # Changes to the importmap will invalidate the etag for HTML responses
   stale_when_importmap_changes
@@ -46,7 +48,11 @@ class ApplicationController < ActionController::Base
     controller_path.start_with?("employee/") && controller_name != "sessions"
   end
 
-  def browser_check_skipped?
-    controller_path == "errors"
+  def admin_browser_check?
+    controller_path.start_with?("admin/")
+  end
+
+  def employee_browser_check_skipped?
+    admin_browser_check? || controller_path == "errors"
   end
 end
