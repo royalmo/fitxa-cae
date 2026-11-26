@@ -22,6 +22,15 @@ SECRET_KEYS=(
   LABSMOBILE_API_TOKEN
 )
 
+TAQUILLA_SECRET_KEYS=(
+  SMTP_HOST
+  SMTP_PORT
+  SMTP_SECURE
+  SMTP_USER
+  SMTP_PASSWORD
+  SMTP_FROM
+)
+
 log() {
   printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2
 }
@@ -34,9 +43,12 @@ Usage:
   production_snapshot stream-latest
   production_snapshot list
 
-Creates production-local backup snapshots for FitxaCAE and FitxaXarranca.
+Creates production-local backup snapshots for FitxaCAE, FitxaXarranca, and Taquilla Campi.
 Snapshots include primary SQLite databases, local Active Storage files, and
-runtime secrets needed to recreate .kamal/secrets.*.
+runtime secrets needed to recreate .kamal/secrets*.
+
+Taquilla Campi is skipped until its Docker volume exists. Once the volume
+exists, its running container is required for every snapshot.
 
 Solid Queue, Solid Cache, and Solid Cable databases are intentionally excluded.
 TEXT
@@ -210,6 +222,64 @@ collect_app() {
     > "$app_dir/metadata/storage_manifest.txt"
 }
 
+collect_taquilla() {
+  local timestamp="$1"
+  local stage="$2"
+  local container
+  local container_tmp="/tmp/taquilla-backup-${timestamp}.sqlite3"
+  local app_dir="$stage/apps/taquilla-campi"
+
+  if ! docker volume inspect taquilla_campi_storage >/dev/null 2>&1; then
+    log "Taquilla Campi volume does not exist yet; skipping"
+    return 0
+  fi
+
+  container="$(docker ps --format '{{.Names}}' | grep -E '^taquilla_campi-web-' | head -n 1 || true)"
+  if [[ -z "$container" ]]; then
+    log "Taquilla Campi volume exists but no running container was found"
+    return 1
+  fi
+
+  log "Collecting Taquilla Campi from $container"
+  mkdir -p "$app_dir/databases" "$app_dir/env" "$app_dir/metadata"
+
+  docker exec "$container" rm -f "$container_tmp"
+  docker exec "$container" node scripts/backup-database.mjs "$container_tmp"
+  docker cp "${container}:${container_tmp}" "$app_dir/databases/taquilla.sqlite3"
+  docker exec "$container" rm -f "$container_tmp"
+
+  docker exec "$container" node -e '
+    const keys = process.argv.slice(1)
+    const data = Object.fromEntries(keys.filter((key) => process.env[key] !== undefined)
+      .map((key) => [key, process.env[key]]))
+    console.log(JSON.stringify(data, null, 2))
+  ' "${TAQUILLA_SECRET_KEYS[@]}" > "$app_dir/env/kamal_secrets.json"
+
+  docker exec "$container" node -e '
+    for (const key of process.argv.slice(1)) {
+      const value = process.env[key]
+      if (value === undefined) continue
+      if (value.includes("\n") || value.includes("\r")) {
+        console.error(`Skipping ${key}: contains a newline`)
+        continue
+      }
+      console.log(`${key}=${value}`)
+    }
+  ' "${TAQUILLA_SECRET_KEYS[@]}" > "$app_dir/env/kamal_secrets.env"
+
+  docker exec "$container" node -e '
+    const Database = require("better-sqlite3")
+    const database = new Database(process.env.DATABASE_PATH, { readonly: true, fileMustExist: true })
+    for (const table of ["users", "sales", "subscriptions", "reservations",
+      "reservation_visits", "settings_changes"]) {
+      console.log(`${table}|${database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count}`)
+    }
+    database.close()
+  ' > "$app_dir/metadata/database_counts.txt"
+
+  docker inspect "$container" --format '{{json .Config.Image}}' > "$app_dir/metadata/image.json"
+}
+
 create_snapshot() {
   local stream="${1:-false}"
   local timestamp
@@ -240,6 +310,8 @@ create_snapshot() {
     IFS=: read -r service docker_slug destination <<< "$spec"
     collect_app "$service" "$docker_slug" "$destination" "$timestamp" "$stage"
   done
+
+  collect_taquilla "$timestamp" "$stage"
 
   tar -C "$stage" -czf "$archive_tmp" .
   mv "$archive_tmp" "$archive"
